@@ -63,15 +63,15 @@ def main():
         plt.show()
 
     # Print summary metrics:
-    print("\nSummary of Part 1 (Pixel-level) Metrics:")
+    print("\n\tPart 1:")
     for idx, (p, r, f) in enumerate(part1_metrics):
         print(f"  {image_files[idx]}: Precision={p:.3f}, Recall={r:.3f}, F-score={f:.3f}")
 
-    print("\nSummary of Part 2 (Cell Detection) Metrics:")
+    print("\n\tPart 2:")
     for idx, (p, r, f) in enumerate(part2_metrics):
         print(f"  {image_files[idx]}: Precision={p:.3f}, Recall={r:.3f}, F-score={f:.3f}")
 
-    print("\nSummary of Part 3 (Segmentation) Metrics (Threshold Metrics):")
+    print("\n\tPart 3:")
     for idx, metrics in enumerate(part3_metrics_all):
         print(f"  {image_files[idx]}:")
         for key, value in metrics.items():
@@ -79,4 +79,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-    
