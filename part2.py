@@ -3,6 +3,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from scipy import ndimage as ndi
 
+
 def detect_boundaries(image):
     """
     Detect white boundaries in the RGB image.
@@ -13,6 +14,7 @@ def detect_boundaries(image):
     boundary_mask = cv2.inRange(image, lower_white, upper_white)
     boundary_mask = (boundary_mask // 255).astype(np.uint8)
     return boundary_mask
+
 
 def compute_modified_distance_transform(image, foreground_mask):
     """
@@ -25,6 +27,7 @@ def compute_modified_distance_transform(image, foreground_mask):
     dt_mask = non_boundary * foreground_mask  # Only compute in foreground
     dt = cv2.distanceTransform(dt_mask.astype(np.uint8), cv2.DIST_L2, 5)
     return dt
+
 
 def find_cell_locations(image, foreground_mask, min_dt_value=5, display=False):
     """
@@ -62,6 +65,7 @@ def find_cell_locations(image, foreground_mask, min_dt_value=5, display=False):
         plt.show()
         
     return cell_locations, dt_smoothed
+
 
 def compute_cell_detection_metrics(cell_locations, gold_cells):
     """

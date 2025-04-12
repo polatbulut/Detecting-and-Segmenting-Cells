@@ -9,7 +9,6 @@ def region_growing(image, foreground_mask, seeds, intensity_threshold=20, displa
     Uses grayscale intensity similarity to determine membership.
     Returns a segmentation map with unique labels for each region (background=0).
     """
-    # Convert the image to grayscale.
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     segmentation = np.zeros(foreground_mask.shape, dtype=np.int32)
     visited = np.zeros(foreground_mask.shape, dtype=bool)
@@ -51,6 +50,7 @@ def region_growing(image, foreground_mask, seeds, intensity_threshold=20, displa
         plt.show()
         
     return segmentation
+
 
 def compute_segmentation_threshold_metrics(segmentation, gold_segmentation, thresholds=[0.5, 0.75, 0.9]):
     """
