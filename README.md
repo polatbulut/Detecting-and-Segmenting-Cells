@@ -3,3 +3,8 @@ A python algorithm for detecting and segmenting cells in live images of the CAMA
 ```
 pip install -r requirements.txt
 ```
+
+
+```bash
+python main.py
+```
