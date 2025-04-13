@@ -37,6 +37,7 @@ def obtain_foreground_mask(image_path, display=False):
         
     return mask_clean, image
 
+
 def compute_pixel_metrics(pred_mask, gold_mask):
     """
     Compute pixel-wise precision, recall and F1-score.

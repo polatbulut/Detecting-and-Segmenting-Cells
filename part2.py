@@ -22,9 +22,8 @@ def compute_modified_distance_transform(image, foreground_mask):
     to the nearest white boundary.
     """
     boundary_mask = detect_boundaries(image)
-    # Invert the boundary mask (so that boundaries are 0 and others 1)
     non_boundary = 1 - boundary_mask  
-    dt_mask = non_boundary * foreground_mask  # Only compute in foreground
+    dt_mask = non_boundary * foreground_mask
     dt = cv2.distanceTransform(dt_mask.astype(np.uint8), cv2.DIST_L2, 5)
     return dt
 
@@ -35,19 +34,13 @@ def find_cell_locations(image, foreground_mask, min_dt_value=5, display=False):
     regional maxima. Returns a list of (x, y) coordinates.
     """
     dt = compute_modified_distance_transform(image, foreground_mask)
-    # Smooth the DT to suppress noise:
     dt_smoothed = cv2.GaussianBlur(dt, (5, 5), 0)
-    # Use a local maximum filter for regional maxima:
     neighborhood_size = 3
     local_max = ndi.maximum_filter(dt_smoothed, size=neighborhood_size) == dt_smoothed
-    # Consider only foreground pixels:
     local_max = local_max & (foreground_mask.astype(bool))
-    # Threshold the regional maxima (only consider strong peaks)
     local_max = local_max & (dt_smoothed >= min_dt_value)
     
-    # Get coordinates (ndarray: [row, col])
     coords = np.argwhere(local_max)
-    # Convert coordinates to list of (x, y)
     cell_locations = [(int(pt[1]), int(pt[0])) for pt in coords]
     
     if display:

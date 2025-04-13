@@ -26,7 +26,6 @@ def region_growing(image, foreground_mask, seeds, intensity_threshold=20, displa
         
         while queue:
             cx, cy = queue.pop(0)
-            # Check 8-connected neighbors:
             for nx in range(cx - 1, cx + 2):
                 for ny in range(cy - 1, cy + 2):
                     if nx < 0 or ny < 0 or nx >= segmentation.shape[1] or ny >= segmentation.shape[0]:

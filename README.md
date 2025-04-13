@@ -6,5 +6,11 @@ pip install -r requirements.txt
 
 
 ```bash
-python main.py
+make clean
 ```
+
+```bash
+make
+```
+
+The results will be saved to output/results.png

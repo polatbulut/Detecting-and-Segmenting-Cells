@@ -22,6 +22,10 @@ def main():
     part2_metrics = []
     part3_metrics_all = []
 
+    part1_results = []
+    part2_results = []
+    part3_results = []
+
     for i in range(len(image_files)):
         print(f"Processing {image_files[i]} ...")
         # Obtain Foreground Mask
@@ -30,6 +34,7 @@ def main():
         p, r, f1 = compute_pixel_metrics(mask_est, gold_mask)
         part1_metrics.append((p, r, f1))
         print(f"Part 1 - Pixel-level Metrics: Precision={p:.3f}, Recall={r:.3f}, F-score={f1:.3f}")
+        part1_results.append(mask_est)
 
         plt.figure()
         plt.title(f"Part 1: Estimated Foreground Mask (Image {i+1})")
@@ -43,6 +48,8 @@ def main():
         p2, r2, f1_2 = compute_cell_detection_metrics(cell_locations, gold_cells)
         part2_metrics.append((p2, r2, f1_2))
         print(f"Part 2 - Cell Detection Metrics: Precision={p2:.3f}, Recall={r2:.3f}, F-score={f1_2:.3f}")
+        image_rgb = image[..., ::-1]
+        part2_results.append((image_rgb, cell_locations))
 
         plt.figure()
         plt.imshow(image[..., ::-1])
@@ -59,7 +66,7 @@ def main():
         print("Part 3 - Segmentation Metrics:")
         for key, value in seg_results.items():
             print(f"   {key}: {value:.3f}")
-
+        part3_results.append(segmentation)
 
         plt.figure()
         plt.title(f"Part 3: Region Growing Segmentation (Image {i+1})")
@@ -69,23 +76,32 @@ def main():
         plt.close()
 
 
-        plt.figure(figsize=(12, 4))
-        plt.subplot(1, 3, 1)
-        plt.title("Estimated Foreground Mask")
-        plt.imshow(mask_est, cmap="gray")
-        plt.subplot(1, 3, 2)
-        plt.title("Cell Locations")
-        plt.imshow(image[..., ::-1])
+    n_images = len(image_files)
+    fig, axes = plt.subplots(n_images, 3, figsize=(9, 5 * n_images))
+    if n_images == 1:
+        axes = np.expand_dims(axes, axis=0)
+    
+    for i in range(n_images):
+        axes[i, 0].imshow(part1_results[i], cmap="gray")
+        axes[i, 0].set_title(f"Image {i+1} - Part 1: Mask")
+        axes[i, 0].axis("off")
+        
+        image_rgb, cell_locations = part2_results[i]
+        axes[i, 1].imshow(image_rgb)
         for (x, y) in cell_locations:
-            plt.plot(x, y, "ro", markersize=4)
-        plt.subplot(1, 3, 3)
-        plt.title("Region Growing Segmentation")
-        plt.imshow(segmentation, cmap="nipy_spectral")
-        plt.tight_layout()
-        plt.savefig(f"output/visual_results_im{i+1}.png")
-        plt.show()
+            axes[i, 1].plot(x, y, "ro", markersize=4)
+        axes[i, 1].set_title(f"Image {i+1} - Part 2: Cell Locations")
+        axes[i, 1].axis("off")
+        
+        axes[i, 2].imshow(part3_results[i], cmap="nipy_spectral")
+        axes[i, 2].set_title(f"Image {i+1} - Part 3: Segmentation")
+        axes[i, 2].axis("off")
+        
+    plt.tight_layout()
+    plt.savefig("output/results.png", dpi=100)
+    plt.show()
 
-    # Print summary metrics:
+    # Summary
     print("\nPart 1:\n")
     for idx, (p, r, f) in enumerate(part1_metrics):
         print(f"  {image_files[idx]}: Precision={p:.3f}, Recall={r:.3f}, F-score={f:.3f}")
