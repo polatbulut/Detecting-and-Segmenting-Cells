@@ -34,7 +34,7 @@ def main():
         plt.figure()
         plt.title(f"Part 1: Estimated Foreground Mask (Image {i+1})")
         plt.imshow(mask_est, cmap="gray")
-        plt.savefig(f"output/part1_mask_im{i+1}.jpg")
+        plt.savefig(f"output/part1/mask_im{i+1}.jpg")
         plt.close()
 
         # Detect Cell Locations
@@ -49,7 +49,7 @@ def main():
         for (x, y) in cell_locations:
             plt.plot(x, y, "ro", markersize=4)
         plt.title(f"Part 2: Detected Cell Locations (Image {i+1})")
-        plt.savefig(f"output/part2_cell_locations_im{i+1}.jpg")
+        plt.savefig(f"output/part2/cell_locations_im{i+1}.jpg")
         plt.close()
 
         # Region Growing Segmentation
@@ -60,13 +60,14 @@ def main():
         for key, value in seg_results.items():
             print(f"   {key}: {value:.3f}")
 
-        
+
         plt.figure()
         plt.title(f"Part 3: Region Growing Segmentation (Image {i+1})")
         plt.imshow(segmentation, cmap="nipy_spectral")
         plt.colorbar()
-        plt.savefig(f"output/part3_segmentation_im{i+1}.jpg")
+        plt.savefig(f"output/part3/segmentation_im{i+1}.jpg")
         plt.close()
+
 
         plt.figure(figsize=(12, 4))
         plt.subplot(1, 3, 1)
