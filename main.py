@@ -59,7 +59,7 @@ def main():
         plt.title("Region Growing Segmentation")
         plt.imshow(segmentation, cmap="nipy_spectral")
         plt.tight_layout()
-        plt.savefig(f"visual_results_im{i+1}.png")
+        plt.savefig(f"output/visual_results_im{i+1}.png")
         plt.show()
 
     # Print summary metrics:
