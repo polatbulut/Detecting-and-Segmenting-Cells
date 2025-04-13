@@ -16,7 +16,6 @@ def region_growing(image, foreground_mask, seeds, intensity_threshold=20, displa
     region_id = 1
     for seed in seeds:
         x, y = seed
-        # Skip if the seed is not in the foreground or already assigned.
         if foreground_mask[y, x] == 0 or segmentation[y, x] != 0:
             continue
         
