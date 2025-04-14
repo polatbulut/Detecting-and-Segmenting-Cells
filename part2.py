@@ -5,10 +5,6 @@ from scipy import ndimage as ndi
 
 
 def detect_boundaries(image):
-    """
-    Detect white boundaries in the RGB image.
-    Assumes white has high values in all channels.
-    """
     lower_white = np.array([240, 240, 240], dtype=np.uint8)
     upper_white = np.array([255, 255, 255], dtype=np.uint8)
     boundary_mask = cv2.inRange(image, lower_white, upper_white)
@@ -17,10 +13,6 @@ def detect_boundaries(image):
 
 
 def compute_modified_distance_transform(image, foreground_mask):
-    """
-    Compute a distance transform based on the distance from each foreground pixel
-    to the nearest white boundary.
-    """
     boundary_mask = detect_boundaries(image)
     non_boundary = 1 - boundary_mask  
     dt_mask = non_boundary * foreground_mask
@@ -29,10 +21,6 @@ def compute_modified_distance_transform(image, foreground_mask):
 
 
 def find_cell_locations(image, foreground_mask, min_dt_value=5, display=False):
-    """
-    Find cell locations by computing a modified distance transform and extracting
-    regional maxima. Returns a list of (x, y) coordinates.
-    """
     dt = compute_modified_distance_transform(image, foreground_mask)
     dt_smoothed = cv2.GaussianBlur(dt, (5, 5), 0)
     neighborhood_size = 3
@@ -61,12 +49,6 @@ def find_cell_locations(image, foreground_mask, min_dt_value=5, display=False):
 
 
 def compute_cell_detection_metrics(cell_locations, gold_cells):
-    """
-    Evaluate cell detection:
-    - For each detected center, check if it falls within a gold cell (gold_cells > 0).
-    - A gold cell is a true positive if exactly one center is found in it.
-    Returns precision, recall and F-score.
-    """
     gold_cell_ids = np.unique(gold_cells)
     gold_cell_ids = gold_cell_ids[gold_cell_ids != 0]
     detection_counts = {cell_id: 0 for cell_id in gold_cell_ids}
