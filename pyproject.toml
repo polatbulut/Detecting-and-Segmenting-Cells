@@ -1,0 +1,182 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cellseg"
+version = "1.0.0"
+description = "Detect and segment cells in brightfield micrographs of the CAMA-1 cell line."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Polat Bulut" }]
+keywords = ["image-processing", "segmentation", "microscopy", "cell-detection"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Typing :: Typed",
+]
+dependencies = [
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    # Headless: the pipeline renders through matplotlib and never calls a cv2 GUI
+    # function, so this avoids pulling libGL into CI and container images.
+    "opencv-python-headless>=4.9",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.11",
+    "pre-commit>=3.7",
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+cellseg = "cellseg.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/polatbulut/Detecting-and-Segmenting-Cells"
+Repository = "https://github.com/polatbulut/Detecting-and-Segmenting-Cells"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cellseg = ["py.typed"]
+
+# ---------------------------------------------------------------------------
+# Ruff: linting and formatting
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "A",      # flake8-builtins
+    "ANN",    # flake8-annotations
+    "ARG",    # flake8-unused-arguments
+    "B",      # flake8-bugbear
+    "C4",     # flake8-comprehensions
+    "D",      # pydocstyle
+    "DTZ",    # flake8-datetimez
+    "E",      # pycodestyle errors
+    "EM",     # flake8-errmsg
+    "ERA",    # eradicate (commented-out code)
+    "F",      # pyflakes
+    "FBT",    # flake8-boolean-trap
+    "I",      # isort
+    "ICN",    # flake8-import-conventions
+    "N",      # pep8-naming
+    "NPY",    # NumPy-specific rules
+    "PERF",   # perflint
+    "PIE",    # flake8-pie
+    "PL",     # pylint
+    "PT",     # flake8-pytest-style
+    "PTH",    # flake8-use-pathlib
+    "RET",    # flake8-return
+    "RSE",    # flake8-raise
+    "RUF",    # ruff-specific rules
+    "S",      # flake8-bandit
+    "SIM",    # flake8-simplify
+    "SLF",    # flake8-self
+    "T20",    # flake8-print
+    "TCH",    # flake8-type-checking
+    "TID",    # flake8-tidy-imports
+    "TRY",    # tryceratops
+    "UP",     # pyupgrade
+    "W",      # pycodestyle warnings
+]
+ignore = [
+    "D203",    # conflicts with D211 (no blank line before class docstring)
+    "D213",    # conflicts with D212 (summary on the first line)
+    "PLR0913", # image-processing functions legitimately take several parameters
+    # The array type aliases are the vocabulary of this codebase and read better
+    # as ordinary imports. There are no import cycles or start-up cost to avoid,
+    # so hiding them in `if TYPE_CHECKING:` blocks would only add noise.
+    "TC001",
+    "TC002",
+    "TC003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# The CLI is the one place that legitimately writes to stdout.
+"src/cellseg/cli.py" = ["T20"]
+# Tests may use assert, magic numbers, and short docstrings.
+"tests/*" = ["ANN", "D", "PLR2004", "S101", "SLF"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.isort]
+known-first-party = ["cellseg"]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+# ---------------------------------------------------------------------------
+# mypy: static type checking
+# ---------------------------------------------------------------------------
+[tool.mypy]
+# Deliberately no `python_version` pin: it must match the interpreter mypy runs
+# under, because recent NumPy stubs use PEP 695 `type` statements that fail to
+# parse when mypy is told to assume an older version. CI covers 3.11 to 3.13.
+files = ["src", "tests"]
+strict = true
+warn_unreachable = true
+warn_unused_ignores = true
+show_error_codes = true
+pretty = true
+
+[[tool.mypy.overrides]]
+# Neither OpenCV nor SciPy ships complete type information.
+module = ["cv2.*", "scipy.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Test bodies are still type-checked; pytest functions and fixtures just are not
+# required to carry `-> None` and parameter annotations.
+module = ["tests.*"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+disallow_any_generics = false
+warn_return_any = false
+
+# ---------------------------------------------------------------------------
+# pytest
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = [
+    "--strict-markers",
+    "--strict-config",
+    "-ra",
+]
+markers = [
+    "slow: tests that process the full-size sample images",
+]
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+source = ["cellseg"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    'if __name__ == .__main__.:',
+]

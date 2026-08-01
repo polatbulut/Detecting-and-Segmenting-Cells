@@ -1,4 +1,14 @@
-matplotlib==3.10.1
-numpy==2.2.4
-opencv-python==4.11.0.86
-scipy==1.15.2
+# Runtime dependencies only.
+#
+# pyproject.toml is the authoritative source; this file exists for
+# `pip install -r requirements.txt` workflows. For development use:
+#
+#     pip install -e ".[dev]"
+#
+# Lower bounds rather than exact pins: the previous exact pins (numpy==2.2.4,
+# scipy==1.15.2) had no wheels for newer interpreters and forced a source build
+# that failed without a Fortran compiler.
+matplotlib>=3.8
+numpy>=1.26
+opencv-python-headless>=4.9
+scipy>=1.11
