@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cellseg"
-version = "1.0.0"
+version = "2.0.0"
 description = "Detect and segment cells in brightfield micrographs of the CAMA-1 cell line."
 readme = "README.md"
 requires-python = ">=3.11"
