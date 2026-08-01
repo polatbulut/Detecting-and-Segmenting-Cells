@@ -8,15 +8,20 @@ against a deliberately naive double loop written at the bottom of this file.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
 from cellseg.arrays import InvalidArrayError
 from cellseg.metrics import (
+    Aggregate,
     OverlapMetrics,
     PrecisionRecallF1,
     _best_overlap_scores,
+    aggregate_scores,
     detection_metrics,
+    detection_metrics_annotated,
     overlap_metrics,
     pixel_metrics,
 )
@@ -285,6 +290,246 @@ def test_detection_metrics_handles_non_contiguous_label_ids():
     result = detection_metrics([(2, 2), (7, 7)], labels)
 
     assert result == PrecisionRecallF1(precision=1.0, recall=1.0, f1=1.0)
+
+
+# ---------------------------------------------------------------------------
+# detection_metrics_annotated
+# ---------------------------------------------------------------------------
+
+
+def _two_cell_annotation():
+    """Return the two-cell label map plus a mask that also marks an unlabelled patch.
+
+    The mask covers both numbered cells *and* rows 1..3 x cols 6..8 — pixels the
+    annotator called foreground but never assigned to any cell.
+    """
+    labels = _two_cell_label_map()
+    mask = (labels != 0).astype(np.uint8)
+    mask[1:4, 6:9] = 1
+    return labels, mask
+
+
+def test_detection_metrics_annotated_hand_computed_beats_plain_precision():
+    """Ignoring the unlabelled-foreground hit lifts precision 0.5 -> 2/3 at equal recall.
+
+    Four detections: one in each cell, one on the unlabelled annotated patch and
+    one on true background. The plain metric charges two false positives
+    (TP=2, FP=2), the annotated metric only one (TP=2, FP=1, 1 ignored).
+    """
+    labels, mask = _two_cell_annotation()
+    locations = [(2, 2), (7, 7), (7, 2), (0, 0)]
+
+    plain = detection_metrics(locations, labels)
+    annotated = detection_metrics_annotated(locations, labels, mask)
+
+    assert plain.precision == 0.5  # 2 / (2 + 2)
+    assert plain.recall == 1.0
+    assert plain.f1 == pytest.approx(2 / 3)
+
+    assert annotated.precision == pytest.approx(2 / 3)  # 2 / (2 + 1)
+    assert annotated.recall == 1.0
+    assert annotated.f1 == pytest.approx(0.8)
+
+    assert annotated.precision > plain.precision
+    assert annotated.recall == plain.recall
+
+
+def test_detection_metrics_annotated_background_detection_is_still_a_false_positive():
+    """A hit where the mask is 0 costs precision exactly as it does in the plain metric."""
+    labels, mask = _two_cell_annotation()
+    locations = [(2, 2), (7, 7), (0, 0)]
+
+    annotated = detection_metrics_annotated(locations, labels, mask)
+
+    assert annotated.precision == pytest.approx(2 / 3)
+    assert annotated.recall == 1.0
+    assert annotated.f1 == pytest.approx(0.8)
+    assert annotated == detection_metrics(locations, labels)
+
+
+def test_detection_metrics_annotated_ignores_hit_on_unlabelled_foreground():
+    """A lone extra hit on annotated-but-unnumbered foreground leaves the scores perfect."""
+    labels, mask = _two_cell_annotation()
+
+    annotated = detection_metrics_annotated([(2, 2), (7, 7), (8, 3)], labels, mask)
+
+    assert annotated == PrecisionRecallF1(precision=1.0, recall=1.0, f1=1.0)
+
+
+def test_detection_metrics_annotated_ignored_hits_do_not_over_detect_a_cell():
+    """Ignored detections sit in no cell, so they cannot disqualify one for over-detection."""
+    labels, mask = _two_cell_annotation()
+
+    annotated = detection_metrics_annotated([(2, 2), (6, 1), (7, 2), (8, 3)], labels, mask)
+
+    # Cell 1 keeps its single hit; the three patch hits vanish. Cell 2 is missed.
+    assert annotated.precision == 1.0
+    assert annotated.recall == 0.5
+    assert annotated.f1 == pytest.approx(2 / 3)
+
+
+def test_detection_metrics_annotated_two_hits_in_one_cell_is_still_not_a_true_positive():
+    """The exactly-one-hit rule is untouched: labelled pixels never get ignored."""
+    labels, mask = _two_cell_annotation()
+
+    annotated = detection_metrics_annotated([(1, 1), (3, 3), (7, 7)], labels, mask)
+
+    assert annotated.precision == 1.0
+    assert annotated.recall == 0.5
+    assert annotated.f1 == pytest.approx(2 / 3)
+
+
+def test_detection_metrics_annotated_all_detections_ignored_scores_zero():
+    """With every detection ignored there is no denominator left, so all scores are 0.0."""
+    labels, mask = _two_cell_annotation()
+
+    annotated = detection_metrics_annotated([(7, 2), (8, 3)], labels, mask)
+
+    assert annotated == PrecisionRecallF1(precision=0.0, recall=0.0, f1=0.0)
+
+
+def test_detection_metrics_annotated_empty_detections():
+    """No detections means every cell is missed, exactly as for the plain metric."""
+    labels, mask = _two_cell_annotation()
+
+    assert detection_metrics_annotated([], labels, mask) == PrecisionRecallF1(0.0, 0.0, 0.0)
+
+
+def test_detection_metrics_annotated_all_foreground_mask_ignores_every_miss():
+    """An all-ones mask leaves no true background, so nothing can be a false positive."""
+    labels = _two_cell_label_map()
+    mask = np.ones((10, 10), dtype=np.uint8)
+
+    annotated = detection_metrics_annotated([(2, 2), (7, 7), (0, 0), (9, 9)], labels, mask)
+
+    assert annotated == PrecisionRecallF1(precision=1.0, recall=1.0, f1=1.0)
+
+
+def test_detection_metrics_annotated_treats_any_non_zero_mask_value_as_foreground():
+    """A mask stored with 255 as foreground behaves the same as a 0/1 mask."""
+    labels, mask = _two_cell_annotation()
+    scaled = (mask * 255).astype(np.uint8)
+
+    locations = [(2, 2), (7, 7), (7, 2)]
+
+    assert detection_metrics_annotated(locations, labels, scaled) == detection_metrics_annotated(
+        locations, labels, mask
+    )
+
+
+def test_detection_metrics_annotated_uses_xy_order_not_row_column():
+    """``(x, y)`` indexes both arrays as ``[y, x]``; a transposed point misses the patch."""
+    labels = np.zeros((10, 10), dtype=np.int32)
+    mask = np.zeros((10, 10), dtype=np.uint8)
+    mask[1:3, 6:8] = 1  # rows 1-2, cols 6-7 of annotated but unlabelled foreground
+
+    ignored = detection_metrics_annotated([(6, 1)], labels, mask)
+    transposed = detection_metrics_annotated([(1, 6)], labels, mask)
+
+    assert ignored == PrecisionRecallF1(precision=0.0, recall=0.0, f1=0.0)
+    assert transposed == PrecisionRecallF1(precision=0.0, recall=0.0, f1=0.0)
+    # Both score 0.0, but only the transposed point was counted as a false positive,
+    # which the all-foreground contrast below makes observable.
+    labels[0, 0] = 1
+    assert detection_metrics_annotated([(0, 0), (6, 1)], labels, mask).precision == 1.0
+    assert detection_metrics_annotated([(0, 0), (1, 6)], labels, mask).precision == 0.5
+
+
+def test_detection_metrics_annotated_rejects_shape_mismatch():
+    """A mask that does not cover the same image as the labels is a caller error."""
+    labels = np.zeros((4, 4), dtype=np.int32)
+    mask = np.zeros((4, 5), dtype=np.uint8)
+
+    with pytest.raises(InvalidArrayError, match="must have the same shape"):
+        detection_metrics_annotated([(0, 0)], labels, mask)
+
+
+@pytest.mark.parametrize("point", [(-1, 0), (0, -1), (10, 0), (0, 10), (10, 10)])
+def test_detection_metrics_annotated_out_of_bounds_raises_index_error(point):
+    """Detections outside the annotated image raise IndexError instead of wrapping."""
+    labels, mask = _two_cell_annotation()
+
+    with pytest.raises(IndexError, match="lies outside the 10x10 annotation"):
+        detection_metrics_annotated([point], labels, mask)
+
+
+@pytest.mark.parametrize("shape", [(4,), (2, 2, 3)])
+def test_detection_metrics_annotated_rejects_non_2d_labels(shape):
+    """A non-2-D label map is rejected before any counting happens."""
+    labels = np.zeros(shape, dtype=np.int32)
+    mask = np.zeros((4, 4), dtype=np.uint8)
+
+    with pytest.raises(InvalidArrayError, match="reference_labels must be a 2-D array"):
+        detection_metrics_annotated([(0, 0)], labels, mask)
+
+
+@pytest.mark.parametrize("shape", [(4,), (2, 2, 3)])
+def test_detection_metrics_annotated_rejects_non_2d_mask(shape):
+    """A non-2-D mask is rejected even when the label map is well formed."""
+    labels = np.zeros((4, 4), dtype=np.int32)
+    mask = np.zeros(shape, dtype=np.uint8)
+
+    with pytest.raises(InvalidArrayError, match="reference_mask must be a 2-D array"):
+        detection_metrics_annotated([(0, 0)], labels, mask)
+
+
+def _random_cell_map(rng, shape, cell_count):
+    """Paint one small random rectangle per label, later labels overwriting earlier ones."""
+    height, width = shape
+    labels = np.zeros(shape, dtype=np.int32)
+    for label_id in range(1, cell_count + 1):
+        row = int(rng.integers(0, height))
+        column = int(rng.integers(0, width))
+        row_stop = row + int(rng.integers(1, 4))
+        column_stop = column + int(rng.integers(1, 4))
+        labels[row:row_stop, column:column_stop] = label_id
+    return labels
+
+
+def _random_points(rng, shape, count):
+    """Draw ``count`` uniformly random in-bounds ``(x, y)`` detections."""
+    height, width = shape
+    columns = rng.integers(0, width, size=count)
+    rows = rng.integers(0, height, size=count)
+    return [(int(x), int(y)) for x, y in zip(columns, rows, strict=True)]
+
+
+def _agreeing_detection_case(seed):
+    """Build a ``(labels, mask, locations)`` case where ``mask`` is exactly ``labels != 0``."""
+    rng = np.random.default_rng(9000 + seed)
+    shape = (int(rng.integers(4, 12)), int(rng.integers(4, 12)))
+    labels = _random_cell_map(rng, shape, int(rng.integers(1, 5)))
+    mask = (labels != 0).astype(np.uint8)
+    locations = _random_points(rng, shape, int(rng.integers(0, 9)))
+    return labels, mask, locations
+
+
+_AGREEMENT_SEEDS = range(15)
+
+
+@pytest.mark.parametrize("seed", _AGREEMENT_SEEDS)
+def test_detection_metrics_annotated_matches_plain_when_mask_equals_labels(seed):
+    """With no unlabelled annotated foreground there is nothing to ignore, so both agree."""
+    labels, mask, locations = _agreeing_detection_case(seed)
+
+    assert np.array_equal(mask != 0, labels != 0)  # the precondition under test
+
+    annotated = detection_metrics_annotated(locations, labels, mask)
+    plain = detection_metrics(locations, labels)
+
+    assert annotated == plain
+
+
+def test_random_agreement_cases_are_not_degenerate():
+    """Guard the agreement above against passing only because every score was 0.0."""
+    results = [
+        detection_metrics(locations, labels)
+        for labels, _, locations in map(_agreeing_detection_case, _AGREEMENT_SEEDS)
+    ]
+
+    assert any(result.f1 > 0.0 for result in results)
+    assert any(result.precision == 1.0 for result in results)
+    assert any(0.0 < result.precision < 1.0 for result in results)
 
 
 # ---------------------------------------------------------------------------
@@ -560,6 +805,117 @@ def test_overlap_metrics_str():
     )
 
     assert str(metrics) == "dice@0.5=0.250 iou@0.5=0.125"
+
+
+# ---------------------------------------------------------------------------
+# Aggregate / aggregate_scores
+# ---------------------------------------------------------------------------
+
+
+def test_aggregate_scores_hand_computed():
+    """[0.0, 1.0] has mean 0.5 and population std 0.5, both exactly representable."""
+    result = aggregate_scores([0.0, 1.0])
+
+    assert result == Aggregate(mean=0.5, std=0.5, count=2)
+
+
+@pytest.mark.parametrize(
+    ("values", "mean", "std"),
+    [
+        ([0.0, 1.0], 0.5, 0.5),
+        ([2.0, 2.0, 2.0], 2.0, 0.0),
+        ([1.0, 2.0, 3.0, 4.0], 2.5, math.sqrt(1.25)),
+        ([-1.0, 1.0], 0.0, 1.0),
+        ([0.25, 0.75, 0.5], 0.5, math.sqrt(1 / 24)),
+    ],
+)
+def test_aggregate_scores_mean_and_population_std(values, mean, std):
+    """The mean and the ddof=0 standard deviation match hand-computed values."""
+    result = aggregate_scores(values)
+
+    assert result.mean == pytest.approx(mean)
+    assert result.std == pytest.approx(std)
+    assert result.count == len(values)
+
+
+def test_aggregate_scores_uses_population_std_not_sample_std():
+    """The divisor is n, not n-1: [0.0, 1.0] gives 0.5 rather than sqrt(0.5)."""
+    result = aggregate_scores([0.0, 1.0])
+
+    assert result.std == 0.5
+    assert result.std != pytest.approx(math.sqrt(0.5))
+
+
+def test_aggregate_scores_single_value_has_zero_std():
+    """One value is its own mean and spreads exactly 0.0, never NaN."""
+    result = aggregate_scores([0.42])
+
+    assert result.mean == 0.42
+    assert result.std == 0.0
+    assert result.count == 1
+
+
+@pytest.mark.parametrize("count", [1, 2, 5, 17])
+def test_aggregate_scores_count_matches_input_length(count):
+    """``count`` reports how many values were aggregated, not how many were distinct."""
+    result = aggregate_scores([0.5] * count)
+
+    assert result.count == count
+    assert result.std == 0.0
+
+
+def test_aggregate_scores_is_order_independent():
+    """Shuffling the values leaves the summary unchanged."""
+    values = [0.1, 0.9, 0.4, 0.4, 0.7]
+
+    assert aggregate_scores(values) == aggregate_scores(list(reversed(values)))
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[0.0, 1.0], (0.0, 1.0), np.array([0.0, 1.0])],
+    ids=["list", "tuple", "ndarray"],
+)
+def test_aggregate_scores_accepts_any_sequence(values):
+    """Lists, tuples and NumPy arrays all summarise identically."""
+    result = aggregate_scores(values)
+
+    assert result == Aggregate(mean=0.5, std=0.5, count=2)
+
+
+@pytest.mark.parametrize(
+    "empty",
+    [[], (), np.array([], dtype=np.float64)],
+    ids=["list", "tuple", "ndarray"],
+)
+def test_aggregate_scores_rejects_empty_sequence(empty):
+    """There is nothing to average, so an empty input is a caller error, not NaN."""
+    with pytest.raises(ValueError, match="requires at least one value"):
+        aggregate_scores(empty)
+
+
+def test_aggregate_as_dict_keys():
+    """The summary serialises under the fixed keys mean/std/count, in that order."""
+    result = aggregate_scores([0.0, 1.0])
+
+    assert result.as_dict() == {"mean": 0.5, "std": 0.5, "count": 2}
+    assert list(result.as_dict()) == ["mean", "std", "count"]
+
+
+def test_aggregate_str():
+    """The log rendering shows three decimals plus the sample count."""
+    result = Aggregate(mean=0.25, std=1.0 / 3.0, count=3)
+
+    assert str(result) == "0.250 +/- 0.333 (n=3)"
+
+
+def test_aggregate_scores_returns_plain_floats():
+    """The fields are Python scalars, so the summary is JSON-serialisable as-is."""
+    result = aggregate_scores([0.0, 1.0, 2.0])
+
+    assert type(result.mean) is float
+    assert type(result.std) is float
+    assert type(result.count) is int
 
 
 # ---------------------------------------------------------------------------

@@ -86,6 +86,32 @@ class OverlapMetrics:
         return " ".join(f"{key}={value:.3f}" for key, value in self.as_dict().items())
 
 
+@dataclass(frozen=True, slots=True)
+class Aggregate:
+    """Summary of one metric across several samples.
+
+    Attributes:
+        mean: Arithmetic mean of the values.
+        std: Population standard deviation (``ddof=0``), so a single value
+            summarises as 0.0 rather than being undefined. The samples in hand
+            *are* the whole set being described, not a draw from a larger
+            population, so no sample correction is applied.
+        count: Number of values that were aggregated.
+    """
+
+    mean: float
+    std: float
+    count: int
+
+    def as_dict(self) -> dict[str, float]:
+        """Return the summary as a JSON-serialisable mapping."""
+        return {"mean": self.mean, "std": self.std, "count": self.count}
+
+    def __str__(self) -> str:
+        """Return a compact single-line rendering for log output."""
+        return f"{self.mean:.3f} +/- {self.std:.3f} (n={self.count})"
+
+
 def _precision_recall_f1(
     true_positives: int,
     false_positives: int,
@@ -186,6 +212,81 @@ def detection_metrics(
 
     true_positives = sum(1 for hits in hits_per_cell.values() if hits == 1)
     false_negatives = len(reference_ids) - true_positives
+    return _precision_recall_f1(true_positives, false_positives, false_negatives)
+
+
+def detection_metrics_annotated(
+    locations: Sequence[Point],
+    reference_labels: LabelMap,
+    reference_mask: BinaryMask,
+) -> PrecisionRecallF1:
+    """Score detected cell centres, ignoring hits on unlabelled annotated foreground.
+
+    The ground truth ships two annotations per image, and they do not agree: the
+    gold foreground mask marks 55k-98k more pixels as cell than the gold label
+    map assigns to any numbered cell. A detection landing there is on genuine
+    annotated foreground but inside no scoreable cell, so :func:`detection_metrics`
+    charges it as a false positive even though the annotator considered it a
+    cell pixel.
+
+    This variant *ignores* such detections — they count as neither a true nor a
+    false positive, and they cannot make a cell over-detected because they are
+    not inside one. Every other rule is identical to :func:`detection_metrics`:
+    a ground-truth cell is found only when exactly one detection lands in it,
+    and a detection on true background is still a false positive.
+
+    Note:
+        This is a supplementary diagnostic, useful for telling "detected
+        something the annotator called background" apart from "detected
+        something the annotator called cell but never numbered".
+        :func:`detection_metrics` remains the primary, assignment-specified
+        metric, and is the one to quote when comparing against published
+        numbers.
+
+    Args:
+        locations: Detected centres as ``(x, y)`` pairs.
+        reference_labels: An ``(H, W)`` int label map; 0 is background.
+        reference_mask: An ``(H, W)`` ground-truth foreground mask covering the
+            same image; non-zero is annotated foreground.
+
+    Returns:
+        Detection precision, recall and F-score, with detections on unlabelled
+        annotated foreground excluded from the counts.
+
+    Raises:
+        InvalidArrayError: If either array is not 2-D or the shapes disagree.
+        IndexError: If a detection lies outside the annotated image.
+    """
+    ensure_2d(reference_labels, "reference_labels")
+    ensure_2d(reference_mask, "reference_mask")
+    ensure_same_shape(reference_labels, reference_mask, "reference_labels", "reference_mask")
+    height, width = reference_labels.shape
+
+    reference_ids = np.unique(reference_labels)
+    reference_ids = reference_ids[reference_ids != 0]
+
+    hits_per_cell: dict[int, int] = dict.fromkeys(reference_ids.tolist(), 0)
+    false_positives = 0
+    ignored = 0
+    for x, y in locations:
+        if not (0 <= x < width and 0 <= y < height):
+            msg = f"Detection ({x}, {y}) lies outside the {width}x{height} annotation"
+            raise IndexError(msg)
+        label = int(reference_labels[y, x])
+        if label != 0:
+            hits_per_cell[label] += 1
+        elif reference_mask[y, x] != 0:
+            ignored += 1
+        else:
+            false_positives += 1
+
+    true_positives = sum(1 for hits in hits_per_cell.values() if hits == 1)
+    false_negatives = len(reference_ids) - true_positives
+    logger.debug(
+        "Ignored %d of %d detections on unlabelled annotated foreground",
+        ignored,
+        len(locations),
+    )
     return _precision_recall_f1(true_positives, false_positives, false_negatives)
 
 
@@ -303,3 +404,22 @@ def overlap_metrics(
         predicted_region_count=predicted_count,
         reference_region_count=reference_count,
     )
+
+
+def aggregate_scores(values: Sequence[float]) -> Aggregate:
+    """Summarise one metric measured across several samples.
+
+    Args:
+        values: One score per sample, in any order.
+
+    Returns:
+        The mean, population standard deviation and number of values.
+
+    Raises:
+        ValueError: If ``values`` is empty, since there is nothing to average.
+    """
+    if not len(values):
+        msg = "aggregate_scores requires at least one value, got an empty sequence"
+        raise ValueError(msg)
+    scores = np.asarray(values, dtype=np.float64)
+    return Aggregate(mean=float(scores.mean()), std=float(scores.std()), count=int(scores.size))
