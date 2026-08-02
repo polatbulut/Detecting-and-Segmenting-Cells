@@ -35,21 +35,32 @@ class DatasetError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class Sample:
-    """One image together with its two ground-truth annotation files.
+    """One image, optionally paired with its two ground-truth annotation files.
+
+    Annotations are optional so the pipeline can also run on new, unlabelled
+    images; :attr:`has_ground_truth` tells the pipeline whether metrics can be
+    computed for this sample.
 
     Attributes:
         name: Stem of the image file, e.g. ``"im1"``. Used to name outputs.
         image_path: Path to the RGB micrograph.
         gold_mask_path: Path to the whitespace-delimited foreground mask, whose
-            values are 0 (background) and 1 (foreground).
+            values are 0 (background) and 1 (foreground), or ``None`` when the
+            image is unannotated.
         gold_cells_path: Path to the whitespace-delimited label map, where 0 is
-            background and each positive integer identifies one annotated cell.
+            background and each positive integer identifies one annotated cell,
+            or ``None`` when the image is unannotated.
     """
 
     name: str
     image_path: Path
-    gold_mask_path: Path
-    gold_cells_path: Path
+    gold_mask_path: Path | None = None
+    gold_cells_path: Path | None = None
+
+    @property
+    def has_ground_truth(self) -> bool:
+        """Whether both annotation files are present, so metrics can be scored."""
+        return self.gold_mask_path is not None and self.gold_cells_path is not None
 
 
 def _natural_sort_key(sample_name: str) -> tuple[object, ...]:
@@ -70,12 +81,54 @@ def _natural_sort_key(sample_name: str) -> tuple[object, ...]:
     )
 
 
+def _select_by_name(samples: list[Sample], names: tuple[str, ...] | None) -> list[Sample]:
+    """Filter discovered samples down to a requested subset.
+
+    Args:
+        samples: Samples already sorted into natural order.
+        names: Requested stems, or ``None`` to keep everything.
+
+    Returns:
+        The requested samples in the order asked for, or all of ``samples``.
+
+    Raises:
+        DatasetError: If a requested name is absent.
+    """
+    if names is None:
+        return samples
+    by_name = {sample.name: sample for sample in samples}
+    unknown = sorted(set(names) - by_name.keys())
+    if unknown:
+        available = ", ".join(sorted(by_name))
+        msg = f"Unknown sample(s): {', '.join(unknown)}. Available: {available}"
+        raise DatasetError(msg)
+    return [by_name[name] for name in names]
+
+
+def _iter_image_paths(data_dir: Path) -> list[Path]:
+    """List every readable image file in a directory.
+
+    Args:
+        data_dir: Directory to scan.
+
+    Returns:
+        Image paths in filesystem order.
+
+    Raises:
+        DatasetError: If ``data_dir`` is not a directory.
+    """
+    if not data_dir.is_dir():
+        msg = f"Data directory {data_dir} does not exist"
+        raise DatasetError(msg)
+    return [p for p in sorted(data_dir.iterdir()) if p.suffix.lower() in IMAGE_SUFFIXES]
+
+
 def discover_samples(data_dir: Path, names: tuple[str, ...] | None = None) -> list[Sample]:
     """Find every annotated image in ``data_dir``.
 
     An image qualifies only if both of its ground-truth files are present, so a
     partially annotated directory fails loudly instead of silently skipping
-    evaluation.
+    evaluation. Use :func:`discover_images` to process unannotated images.
 
     Args:
         data_dir: Directory holding the images and their ``*_gold_*.txt`` files.
@@ -92,14 +145,8 @@ def discover_samples(data_dir: Path, names: tuple[str, ...] | None = None) -> li
             complete samples, if an image is missing an annotation file, or if a
             requested name is absent.
     """
-    if not data_dir.is_dir():
-        msg = f"Data directory {data_dir} does not exist"
-        raise DatasetError(msg)
-
     samples: list[Sample] = []
-    for image_path in sorted(data_dir.iterdir()):
-        if image_path.suffix.lower() not in IMAGE_SUFFIXES:
-            continue
+    for image_path in _iter_image_paths(data_dir):
         name = image_path.stem
         gold_mask_path = data_dir / f"{name}{GOLD_MASK_SUFFIX}"
         gold_cells_path = data_dir / f"{name}{GOLD_CELLS_SUFFIX}"
@@ -115,17 +162,73 @@ def discover_samples(data_dir: Path, names: tuple[str, ...] | None = None) -> li
         raise DatasetError(msg)
 
     samples.sort(key=lambda sample: _natural_sort_key(sample.name))
+    return _select_by_name(samples, names)
 
-    if names is None:
-        return samples
 
-    by_name = {sample.name: sample for sample in samples}
-    unknown = sorted(set(names) - by_name.keys())
-    if unknown:
-        available = ", ".join(sorted(by_name))
-        msg = f"Unknown sample(s): {', '.join(unknown)}. Available: {available}"
+def discover_images(data_dir: Path, names: tuple[str, ...] | None = None) -> list[Sample]:
+    """Find every image in ``data_dir``, with ground truth only where it exists.
+
+    This is the discovery path for prediction on new data: an image with no
+    annotation files is returned with :attr:`Sample.has_ground_truth` false
+    rather than raising, so the pipeline can segment it and skip scoring.
+
+    Args:
+        data_dir: Directory holding the images, and optionally their
+            ``*_gold_*.txt`` files.
+        names: Optional subset of sample stems to keep, in which case every
+            requested name must exist.
+
+    Returns:
+        Every discovered image, sorted naturally by name.
+
+    Raises:
+        DatasetError: If ``data_dir`` is not a directory, holds no images, or a
+            requested name is absent.
+    """
+    samples: list[Sample] = []
+    for image_path in _iter_image_paths(data_dir):
+        name = image_path.stem
+        gold_mask_path = data_dir / f"{name}{GOLD_MASK_SUFFIX}"
+        gold_cells_path = data_dir / f"{name}{GOLD_CELLS_SUFFIX}"
+        annotated = gold_mask_path.is_file() and gold_cells_path.is_file()
+        samples.append(
+            Sample(
+                name=name,
+                image_path=image_path,
+                gold_mask_path=gold_mask_path if annotated else None,
+                gold_cells_path=gold_cells_path if annotated else None,
+            )
+        )
+
+    if not samples:
+        suffixes = ", ".join(IMAGE_SUFFIXES)
+        msg = f"No images found in {data_dir} (looked for: {suffixes})"
         raise DatasetError(msg)
-    return [by_name[name] for name in names]
+
+    samples.sort(key=lambda sample: _natural_sort_key(sample.name))
+    return _select_by_name(samples, names)
+
+
+def _sniff_delimiter(path: Path) -> str | None:
+    """Detect whether a text grid is comma- or whitespace-separated.
+
+    The bundled ground truth is whitespace-delimited, but
+    :func:`cellseg.export.save_label_map` writes comma-separated CSV. Without
+    sniffing, the package could not re-read its own exports.
+
+    Args:
+        path: Path to the text file.
+
+    Returns:
+        ``","`` for a comma-separated file, or ``None`` to let NumPy split on
+        arbitrary whitespace.
+    """
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                return "," if "," in stripped else None
+    return None
 
 
 def load_image(path: Path) -> ColorImage:
@@ -158,6 +261,10 @@ def load_label_map(path: Path) -> LabelMap:
     (or, on modern NumPy, raises) for the many images whose cell count exceeds
     255, which would corrupt every downstream metric.
 
+    Both the whitespace-delimited ground-truth grids and the comma-separated CSV
+    written by :func:`cellseg.export.save_label_map` are accepted, so an exported
+    label map can be read straight back in.
+
     Args:
         path: Path to the annotation text file.
 
@@ -172,7 +279,7 @@ def load_label_map(path: Path) -> LabelMap:
         msg = f"Annotation file {path} does not exist"
         raise DatasetError(msg)
     try:
-        raw = np.loadtxt(path, dtype=np.int32)
+        raw = np.loadtxt(path, dtype=np.int32, delimiter=_sniff_delimiter(path))
     except ValueError as error:
         msg = f"Could not parse integer label map at {path}: {error}"
         raise DatasetError(msg) from error

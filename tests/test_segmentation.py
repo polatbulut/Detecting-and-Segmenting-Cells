@@ -5,6 +5,9 @@ locked a pixel out of every later region as soon as any earlier region had
 examined and rejected it. ``_legacy_region_growing`` below reproduces that
 behaviour so the regression fixture can be shown to actually discriminate
 between the broken and the fixed semantics.
+
+The second half covers the default algorithm, :func:`watershed`, and the
+:func:`segment` dispatcher that chooses between the two.
 """
 
 from __future__ import annotations
@@ -15,8 +18,12 @@ import numpy as np
 import pytest
 
 from cellseg.arrays import InvalidArrayError
-from cellseg.config import SegmentationConfig
-from cellseg.segmentation import region_growing
+from cellseg.config import (
+    SegmentationConfig,
+    SegmentationMethod,
+    parse_segmentation_method,
+)
+from cellseg.segmentation import region_growing, segment, watershed
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -420,3 +427,426 @@ def test_non_binary_mask_raises_invalid_array_error():
 
     with pytest.raises(InvalidArrayError, match="foreground_mask must contain only 0 and 1"):
         region_growing(gray, mask, [(0, 0)])
+
+
+# ---------------------------------------------------------------------------
+# Watershed fixtures
+# ---------------------------------------------------------------------------
+
+#: ``(rows, cols)`` of the two blobs built by :func:`_separated_blobs`.
+_BLOB_A = (slice(3, 13), slice(2, 10))
+_BLOB_B = (slice(3, 13), slice(14, 22))
+
+#: Centres of those blobs as ``(x, y)`` seeds, and a background point between them.
+_SEED_A = (5, 7)
+_SEED_B = (17, 7)
+_SEED_BETWEEN = (12, 7)
+
+
+def _as_color(gray):
+    """Stack a grayscale image into the 3-channel BGR image the watershed floods."""
+    return np.repeat(gray[:, :, np.newaxis], 3, axis=2)
+
+
+def _separated_blobs():
+    """A 16x24 field holding two bright 10x8 blobs with four background columns between.
+
+    Returns the ``(image, gray, mask)`` triple, so the same fixture can be fed
+    to :func:`watershed`, :func:`region_growing` and :func:`segment`.
+    """
+    mask = np.zeros((16, 24), dtype=np.uint8)
+    mask[_BLOB_A] = 1
+    mask[_BLOB_B] = 1
+    gray = np.where(mask == 1, 220, 20).astype(np.uint8)
+    return _as_color(gray), gray, mask
+
+
+def _blob_interior(blob):
+    """The blob eroded by one pixel: the pixels a basin must own.
+
+    ``cv2.watershed`` turns the outermost ring of a basin into ridge pixels
+    where it abuts the background marker, so the interior is the part of the
+    blob the flood is guaranteed to keep.
+    """
+    rows, cols = blob
+    interior = np.zeros((16, 24), dtype=bool)
+    interior[rows.start + 1 : rows.stop - 1, cols.start + 1 : cols.stop - 1] = True
+    return interior
+
+
+def _blob_mask(blob):
+    """A boolean mask of one whole blob."""
+    whole = np.zeros((16, 24), dtype=bool)
+    whole[blob] = True
+    return whole
+
+
+def _touching_cells():
+    """Two cell bodies inside one connected mask, parted by a bright membrane column.
+
+    This is the configuration the watershed exists for: region growing cannot
+    split the pair, because the two interiors are not separated by background.
+    """
+    gray = np.full((13, 17), 60, dtype=np.uint8)
+    gray[:, 8] = 240
+    mask = np.zeros((13, 17), dtype=np.uint8)
+    mask[2:11, 2:15] = 1
+    gray[mask == 0] = 0
+    return _as_color(gray), gray, mask
+
+
+def _uniform_field(shape=(9, 13)):
+    """A featureless bright field that is foreground everywhere."""
+    gray = np.full(shape, 130, dtype=np.uint8)
+    return _as_color(gray), gray, np.ones(shape, dtype=np.uint8)
+
+
+def _positive_labels(labels):
+    """The distinct positive labels present, ascending."""
+    return np.unique(labels[labels > 0]).tolist()
+
+
+# ---------------------------------------------------------------------------
+# Watershed: region geometry
+# ---------------------------------------------------------------------------
+
+
+def test_watershed_splits_two_separated_blobs_into_two_regions():
+    """One seed per blob yields two regions, each covering its own blob and no other."""
+    image, _, mask = _separated_blobs()
+
+    labels = watershed(image, mask, [_SEED_A, _SEED_B])
+
+    assert _positive_labels(labels) == [1, 2]
+    for label, blob in ((1, _BLOB_A), (2, _BLOB_B)):
+        region = labels == label
+        assert region[_blob_interior(blob)].all()
+        assert not region[~_blob_mask(blob)].any()
+        assert np.count_nonzero(region) >= np.count_nonzero(_blob_mask(blob)) // 2
+
+
+def test_watershed_labels_nothing_outside_the_foreground_mask():
+    """Background stays 0 even when a seed is dropped right onto it."""
+    image, _, mask = _separated_blobs()
+
+    labels = watershed(image, mask, [_SEED_A, _SEED_BETWEEN, _SEED_B])
+
+    assert not labels[mask == 0].any()
+    assert np.array_equal(labels != 0, (labels != 0) & (mask == 1))
+
+
+def test_watershed_result_is_int32():
+    """The label map keeps the int32 dtype shared with region growing."""
+    image, _, mask = _separated_blobs()
+
+    labels = watershed(image, mask, [_SEED_A, _SEED_B])
+
+    assert labels.dtype == np.int32
+    assert labels.shape == mask.shape
+
+
+def test_watershed_does_not_mutate_its_inputs():
+    """``cv2.watershed`` writes into a private marker array, never into the arguments."""
+    image, _, mask = _separated_blobs()
+    image_before = image.copy()
+    mask_before = mask.copy()
+
+    watershed(image, mask, [_SEED_A, _SEED_B])
+
+    assert np.array_equal(image, image_before)
+    assert np.array_equal(mask, mask_before)
+
+
+# ---------------------------------------------------------------------------
+# Watershed: ridge pixels
+# ---------------------------------------------------------------------------
+
+
+def test_watershed_ridge_pixels_become_zero_and_never_negative():
+    """The -1 ``cv2.watershed`` writes where basins meet must not survive into the output.
+
+    The membrane column sits inside the foreground mask, so a leaked -1 would
+    show up as a negative label rather than as an unsegmented pixel.
+    """
+    image, _, mask = _touching_cells()
+
+    labels = watershed(image, mask, [(5, 6), (11, 6)])
+
+    assert labels.min() == 0
+    assert not (labels < 0).any()
+    membrane = labels[2:11, 8]
+    assert np.array_equal(membrane, np.zeros(9, dtype=np.int32))
+    assert mask[2:11, 8].all()  # the ridge really is inside the foreground
+
+
+def test_watershed_separates_cells_that_region_growing_leaves_merged_at_the_membrane():
+    """The two touching cells come back as two regions, one on each side of the membrane."""
+    image, _, mask = _touching_cells()
+
+    labels = watershed(image, mask, [(5, 6), (11, 6)])
+
+    assert _positive_labels(labels) == [1, 2]
+    assert set(np.unique(labels[3:10, 3:8]).tolist()) == {1}
+    assert set(np.unique(labels[3:10, 9:14]).tolist()) == {2}
+
+
+# ---------------------------------------------------------------------------
+# Watershed: contiguous relabelling
+# ---------------------------------------------------------------------------
+
+
+def test_watershed_segments_seeds_sitting_on_the_image_border():
+    """A seed on the border must still produce a region.
+
+    ``cv2.watershed`` stamps the outermost row and column as ridge pixels before
+    flooding, which silently destroyed every border seed and left the border
+    permanently unlabelled. On the real images that discarded 9-13% of seeds —
+    the edge-clipped cells — and flattered the score by removing them from the
+    metric's denominator. ``watershed`` pads by one pixel to avoid it, so all
+    three seeds below survive.
+    """
+    image, _, mask = _uniform_field()
+    border_seed = (0, 4)
+
+    labels = watershed(image, mask, [border_seed, (3, 4), (9, 4)])
+
+    assert _positive_labels(labels) == [1, 2, 3]
+    assert labels[border_seed[1], border_seed[0]] == 1
+    assert labels[4, 3] == 2
+    assert labels[4, 9] == 3
+
+
+def test_watershed_relabels_after_a_seed_lands_on_background():
+    """A seed on background produces no region, and the later seeds still number 1..N."""
+    image, _, mask = _separated_blobs()
+
+    labels = watershed(image, mask, [_SEED_A, _SEED_BETWEEN, _SEED_B])
+
+    assert _positive_labels(labels) == [1, 2]
+    assert labels[_SEED_A[1], _SEED_A[0]] == 1
+    assert labels[_SEED_B[1], _SEED_B[0]] == 2  # would be 3 without relabelling
+    assert labels[_SEED_BETWEEN[1], _SEED_BETWEEN[0]] == 0
+
+
+def test_watershed_relabels_after_a_duplicate_seed_swallows_a_marker():
+    """Two identical seeds share one marker, and the single region is still label 1."""
+    image, _, mask = _separated_blobs()
+
+    labels = watershed(image, mask, [_SEED_A, _SEED_A])
+
+    assert _positive_labels(labels) == [1]
+    assert labels[_SEED_A[1], _SEED_A[0]] == 1
+
+
+def test_watershed_labels_are_contiguous_from_one():
+    """Whatever survives, ``max`` equals the region count: no gaps anywhere."""
+    image, _, mask = _separated_blobs()
+
+    labels = watershed(image, mask, [_SEED_BETWEEN, _SEED_A, _SEED_BETWEEN, _SEED_B])
+
+    present = _positive_labels(labels)
+    assert present == list(range(1, len(present) + 1))
+    assert int(labels.max()) == len(present)
+
+
+# ---------------------------------------------------------------------------
+# Watershed: seed order and determinism
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("seeds", "expected_a", "expected_b"),
+    [
+        ([_SEED_A, _SEED_B], 1, 2),
+        ([_SEED_B, _SEED_A], 2, 1),
+    ],
+)
+def test_watershed_label_follows_the_seed_index(seeds, expected_a, expected_b):
+    """The label a blob receives tracks the position of its seed in the input sequence."""
+    image, _, mask = _separated_blobs()
+
+    labels = watershed(image, mask, seeds)
+
+    assert labels[_SEED_A[1], _SEED_A[0]] == expected_a
+    assert labels[_SEED_B[1], _SEED_B[0]] == expected_b
+
+
+def test_watershed_is_deterministic_across_repeated_calls():
+    """The same inputs give a bit-identical label map every time."""
+    image, _, mask = _separated_blobs()
+    seeds = [_SEED_B, _SEED_BETWEEN, _SEED_A]
+
+    first = watershed(image, mask, seeds)
+    second = watershed(image, mask, seeds)
+    third = watershed(image, mask, list(seeds))
+
+    assert np.array_equal(first, second)
+    assert np.array_equal(first, third)
+
+
+def test_watershed_empty_seed_list_returns_an_all_zero_int32_map():
+    """No seeds means no regions, and the mask is not consulted at all."""
+    image, _, mask = _separated_blobs()
+
+    labels = watershed(image, mask, [])
+
+    assert labels.shape == mask.shape
+    assert labels.dtype == np.int32
+    assert not labels.any()
+
+
+# ---------------------------------------------------------------------------
+# Watershed: rejecting bad input
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [(-1, 0), (0, -1), (13, 0), (0, 9)],
+)
+def test_watershed_rejects_an_out_of_bounds_seed(seed):
+    """A seed outside the image bounds raises instead of wrapping around."""
+    image, _, mask = _uniform_field()
+
+    with pytest.raises(IndexError, match=r"lies outside the 13x9 image"):
+        watershed(image, mask, [(4, 4), seed])
+
+
+def test_watershed_rejects_a_mask_of_a_different_shape():
+    """The image and the mask must describe the same grid."""
+    image, _, _ = _uniform_field()
+    mask = np.ones((5, 5), dtype=np.uint8)
+
+    with pytest.raises(InvalidArrayError, match="image and foreground_mask must have the same"):
+        watershed(image, mask, [(1, 1)])
+
+
+def test_watershed_rejects_a_single_channel_image():
+    """The watershed floods the colour micrograph, not its grayscale version."""
+    _, gray, mask = _uniform_field()
+
+    with pytest.raises(InvalidArrayError, match=r"image must have shape \(height, width, 3\)"):
+        watershed(gray, mask, [(1, 1)])
+
+
+def test_watershed_rejects_a_non_binary_mask():
+    """A 0/255 mask is refused: the contract is strictly 0/1."""
+    image, _, _ = _uniform_field()
+    mask = np.full((9, 13), 255, dtype=np.uint8)
+
+    with pytest.raises(InvalidArrayError, match="foreground_mask must contain only 0 and 1"):
+        watershed(image, mask, [(1, 1)])
+
+
+# ---------------------------------------------------------------------------
+# segment(): dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_segment_defaults_to_the_watershed():
+    """With no config at all, ``segment`` reproduces ``watershed`` exactly."""
+    image, gray, mask = _touching_cells()
+    seeds = [(5, 6), (11, 6)]
+
+    assert np.array_equal(segment(image, gray, mask, seeds), watershed(image, mask, seeds))
+
+
+def test_segment_with_the_watershed_method_matches_watershed():
+    """``method=WATERSHED`` forwards the colour image and returns the same map."""
+    image, gray, mask = _separated_blobs()
+    seeds = [_SEED_A, _SEED_BETWEEN, _SEED_B]
+    config = SegmentationConfig(method=SegmentationMethod.WATERSHED)
+
+    assert np.array_equal(segment(image, gray, mask, seeds, config), watershed(image, mask, seeds))
+
+
+def test_segment_with_the_region_growing_method_matches_region_growing():
+    """``method=REGION_GROWING`` forwards the grayscale image and the config."""
+    image, gray, mask = _touching_cells()
+    seeds = [(5, 6), (11, 6)]
+    config = SegmentationConfig(method=SegmentationMethod.REGION_GROWING, intensity_threshold=30)
+
+    result = segment(image, gray, mask, seeds, config)
+
+    assert np.array_equal(result, region_growing(gray, mask, seeds, config))
+
+
+def test_segment_dispatches_on_a_method_parsed_from_configuration():
+    """The string a config file carries reaches the right branch once parsed."""
+    image, gray, mask = _touching_cells()
+    seeds = [(5, 6), (11, 6)]
+    config = SegmentationConfig(method=parse_segmentation_method("region-growing"))
+
+    assert np.array_equal(
+        segment(image, gray, mask, seeds, config),
+        region_growing(gray, mask, seeds, config),
+    )
+
+
+def test_the_two_methods_disagree_on_touching_cells():
+    """Pins that the dispatch is observable: the branches cannot be swapped silently."""
+    image, gray, mask = _touching_cells()
+    seeds = [(5, 6), (11, 6)]
+
+    grown = segment(
+        image, gray, mask, seeds, SegmentationConfig(method=SegmentationMethod.REGION_GROWING)
+    )
+    flooded = segment(
+        image, gray, mask, seeds, SegmentationConfig(method=SegmentationMethod.WATERSHED)
+    )
+
+    assert not np.array_equal(grown, flooded)
+    # Region growing keeps the whole blob up to the membrane; the watershed
+    # gives the membrane and the mask border back to the background.
+    assert np.count_nonzero(grown) > np.count_nonzero(flooded)
+
+
+@pytest.mark.parametrize("method", list(SegmentationMethod))
+def test_segment_returns_an_int32_map_for_every_method(method):
+    """Both branches honour the shared int32, contiguous-labels contract."""
+    image, gray, mask = _separated_blobs()
+
+    labels = segment(image, gray, mask, [_SEED_A, _SEED_B], SegmentationConfig(method=method))
+
+    assert labels.dtype == np.int32
+    assert _positive_labels(labels) == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# segment(): validation propagates from whichever algorithm was chosen
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", list(SegmentationMethod))
+def test_segment_propagates_an_out_of_bounds_seed(method):
+    """Both algorithms bounds-check their seeds, and ``segment`` does not swallow it."""
+    image, gray, mask = _uniform_field()
+
+    with pytest.raises(IndexError, match=r"Seed \(20, 1\) lies outside the 13x9 image"):
+        segment(image, gray, mask, [(20, 1)], SegmentationConfig(method=method))
+
+
+@pytest.mark.parametrize(
+    ("method", "message"),
+    [
+        (SegmentationMethod.WATERSHED, "image and foreground_mask must have the same"),
+        (SegmentationMethod.REGION_GROWING, "gray and foreground_mask must have the same"),
+    ],
+)
+def test_segment_propagates_a_shape_mismatch(method, message):
+    """A mask of the wrong size is reported against the array the method actually reads."""
+    image, gray, _ = _uniform_field()
+    mask = np.ones((4, 4), dtype=np.uint8)
+
+    with pytest.raises(InvalidArrayError, match=message):
+        segment(image, gray, mask, [(1, 1)], SegmentationConfig(method=method))
+
+
+@pytest.mark.parametrize("method", list(SegmentationMethod))
+def test_segment_propagates_a_non_binary_mask(method):
+    """The 0/1 mask contract is enforced whichever algorithm runs."""
+    image, gray, _ = _uniform_field()
+    mask = np.full((9, 13), 2, dtype=np.uint8)
+
+    with pytest.raises(InvalidArrayError, match="foreground_mask must contain only 0 and 1"):
+        segment(image, gray, mask, [(1, 1)], SegmentationConfig(method=method))

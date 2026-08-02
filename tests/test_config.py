@@ -1,14 +1,17 @@
 """Tests for the validated configuration objects and the array helpers.
 
 Covers :mod:`cellseg.config` (defaults, immutability, every validation branch
-that raises) and :mod:`cellseg.arrays` (both the accepting and the rejecting
-path of each helper).
+that raises, the legacy preset, TOML/mapping loading, method parsing and
+``evolve``) and :mod:`cellseg.arrays` (both the accepting and the rejecting path
+of each helper).
 """
 
 from __future__ import annotations
 
 import re
+import tomllib
 from dataclasses import FrozenInstanceError
+from typing import Any
 
 import numpy as np
 import pytest
@@ -22,13 +25,23 @@ from cellseg.arrays import (
     ensure_same_shape,
 )
 from cellseg.config import (
+    ConfigError,
     DetectionConfig,
     ForegroundConfig,
     PipelineConfig,
     SegmentationConfig,
+    SegmentationMethod,
+    parse_segmentation_method,
 )
 
 CONFIG_CLASSES = (ForegroundConfig, DetectionConfig, SegmentationConfig, PipelineConfig)
+
+
+def write_toml(tmp_path, text, name="config.toml"):
+    """Write ``text`` to a TOML file under ``tmp_path`` and return its path."""
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -37,12 +50,14 @@ CONFIG_CLASSES = (ForegroundConfig, DetectionConfig, SegmentationConfig, Pipelin
 
 
 def test_foreground_defaults_match_docstring():
-    """Default ForegroundConfig is 5/3/1/1 as documented."""
+    """Default ForegroundConfig is 5/3/1/1 with hole filling and a 35-pixel closing."""
     config = ForegroundConfig()
     assert config.blur_kernel_size == 5
     assert config.morph_kernel_size == 3
     assert config.open_iterations == 1
     assert config.close_iterations == 1
+    assert config.fill_holes is True
+    assert config.closing_kernel_size == 35
 
 
 @pytest.mark.parametrize("field", ["blur_kernel_size", "morph_kernel_size"])
@@ -72,19 +87,52 @@ def test_foreground_accepts_zero_iterations_and_unit_kernels():
     assert config == ForegroundConfig(1, 1, 0, 0)
 
 
+@pytest.mark.parametrize("value", [2, 34, 36, 100])
+def test_foreground_rejects_even_closing_kernel_size(value):
+    """A non-zero second closing kernel must be odd so it has a centre pixel."""
+    pattern = f"^closing_kernel_size must be a positive odd integer, got {value}$"
+    with pytest.raises(ValueError, match=pattern):
+        ForegroundConfig(closing_kernel_size=value)
+
+
+@pytest.mark.parametrize("value", [-1, -2, -35])
+def test_foreground_rejects_negative_closing_kernel_size(value):
+    """Negative sizes are rejected; only 0 (disabled) and positive odd sizes pass."""
+    with pytest.raises(ValueError, match=f"closing_kernel_size .*got {value}$"):
+        ForegroundConfig(closing_kernel_size=value)
+
+
+def test_foreground_accepts_zero_closing_kernel_size():
+    """Zero is the documented way to disable the extra closing pass."""
+    assert ForegroundConfig(closing_kernel_size=0).closing_kernel_size == 0
+
+
+@pytest.mark.parametrize("value", [1, 3, 35, 99])
+def test_foreground_accepts_positive_odd_closing_kernel_size(value):
+    """Any positive odd size is a valid second closing kernel."""
+    assert ForegroundConfig(closing_kernel_size=value).closing_kernel_size == value
+
+
+@pytest.mark.parametrize("fill_holes", [True, False])
+def test_foreground_fill_holes_is_stored_verbatim(fill_holes):
+    """fill_holes is a plain flag with no coercion or validation."""
+    assert ForegroundConfig(fill_holes=fill_holes).fill_holes is fill_holes
+
+
 # ---------------------------------------------------------------------------
 # DetectionConfig
 # ---------------------------------------------------------------------------
 
 
 def test_detection_defaults_match_docstring():
-    """Default DetectionConfig is the 240-255 boundary band with 5/3/5.0 tuning."""
+    """Default DetectionConfig is the 240-255 band with 5/3/5.0 tuning and 15-pixel NMS."""
     config = DetectionConfig()
     assert config.boundary_lower == 240
     assert config.boundary_upper == 255
     assert config.smoothing_kernel_size == 5
     assert config.neighborhood_size == 3
     assert config.min_distance_value == 5.0
+    assert config.min_separation == 15
 
 
 @pytest.mark.parametrize(
@@ -139,6 +187,20 @@ def test_detection_accepts_zero_min_distance_value():
     assert DetectionConfig(min_distance_value=0.0).min_distance_value == 0.0
 
 
+@pytest.mark.parametrize("value", [-1, -15])
+def test_detection_rejects_negative_min_separation(value):
+    """A negative suppression radius is meaningless and is rejected."""
+    pattern = f"^min_separation must be non-negative, got {value}$"
+    with pytest.raises(ValueError, match=pattern):
+        DetectionConfig(min_separation=value)
+
+
+@pytest.mark.parametrize("value", [0, 1, 15, 200])
+def test_detection_accepts_non_negative_min_separation(value):
+    """Zero disables suppression and is accepted: the check is < 0, not <= 0."""
+    assert DetectionConfig(min_separation=value).min_separation == value
+
+
 def test_detection_validates_range_before_ordering():
     """An out-of-range lower bound reports the range error, not the ordering one."""
     pattern = f"^boundary_lower must be within {re.escape('[0, 255]')}, got 300$"
@@ -152,10 +214,51 @@ def test_detection_validates_range_before_ordering():
 
 
 def test_segmentation_defaults_match_docstring():
-    """Default SegmentationConfig is threshold 20 with the 0.5/0.75/0.9 cut-offs."""
+    """Default SegmentationConfig is watershed, threshold 20, 0.5/0.75/0.9 cut-offs."""
     config = SegmentationConfig()
+    assert config.method is SegmentationMethod.WATERSHED
     assert config.intensity_threshold == 20
     assert config.overlap_thresholds == (0.5, 0.75, 0.9)
+
+
+@pytest.mark.parametrize(
+    ("method", "raw"),
+    [
+        (SegmentationMethod.WATERSHED, "watershed"),
+        (SegmentationMethod.REGION_GROWING, "region-growing"),
+    ],
+)
+def test_segmentation_method_is_a_str_enum(method, raw):
+    """SegmentationMethod members are strings, so they compare equal to their values."""
+    assert issubclass(SegmentationMethod, str)
+    assert method.value == raw
+    assert method == raw
+    assert isinstance(method, str)
+
+
+def test_segmentation_method_lists_watershed_first():
+    """Membership order is watershed (the default) then the legacy region growing."""
+    assert tuple(SegmentationMethod) == (
+        SegmentationMethod.WATERSHED,
+        SegmentationMethod.REGION_GROWING,
+    )
+
+
+@pytest.mark.parametrize("method", list(SegmentationMethod))
+def test_segmentation_accepts_the_plain_string_form_of_each_method(method):
+    """A raw string from a config file is accepted and behaves as the enum member."""
+    raw: Any = str(method.value)
+    from_string = SegmentationConfig(method=raw)
+    assert from_string.method == method
+    assert from_string == SegmentationConfig(method=method)
+
+
+@pytest.mark.parametrize("value", ["", "Watershed", "region_growing", "flood"])
+def test_segmentation_rejects_unknown_method(value):
+    """An unrecognised method is rejected, listing the valid values."""
+    message = f"method must be one of: watershed, region-growing; got {value!r}"
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        SegmentationConfig(method=value)
 
 
 @pytest.mark.parametrize("value", [-1, -20])
@@ -237,6 +340,368 @@ def test_pipeline_keeps_supplied_stage_configs():
 
 
 # ---------------------------------------------------------------------------
+# PipelineConfig.legacy
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_disables_every_improvement():
+    """legacy() turns off hole filling, the extra closing, NMS and watershed."""
+    config = PipelineConfig.legacy()
+    assert config.foreground.fill_holes is False
+    assert config.foreground.closing_kernel_size == 0
+    assert config.detection.min_separation == 0
+    assert config.segmentation.method is SegmentationMethod.REGION_GROWING
+
+
+def test_legacy_keeps_the_shared_defaults():
+    """Only the four improvement switches differ; the rest of the tuning is untouched."""
+    legacy = PipelineConfig.legacy()
+    default = PipelineConfig()
+    assert legacy.foreground.blur_kernel_size == default.foreground.blur_kernel_size
+    assert legacy.foreground.morph_kernel_size == default.foreground.morph_kernel_size
+    assert legacy.detection.boundary_lower == default.detection.boundary_lower
+    assert legacy.detection.min_distance_value == default.detection.min_distance_value
+    assert legacy.segmentation.intensity_threshold == default.segmentation.intensity_threshold
+    assert legacy.segmentation.overlap_thresholds == default.segmentation.overlap_thresholds
+
+
+def test_legacy_differs_from_the_default_configuration():
+    """The improved defaults are a genuinely different configuration from the legacy one."""
+    assert PipelineConfig.legacy() != PipelineConfig()
+
+
+def test_legacy_returns_an_equal_but_fresh_config_each_call():
+    """legacy() is a factory, not a shared singleton."""
+    first = PipelineConfig.legacy()
+    second = PipelineConfig.legacy()
+    assert first == second
+    assert first is not second
+
+
+# ---------------------------------------------------------------------------
+# PipelineConfig.from_mapping
+# ---------------------------------------------------------------------------
+
+
+def test_from_mapping_empty_gives_the_defaults():
+    """An empty mapping omits every section, so every stage keeps its defaults."""
+    assert PipelineConfig.from_mapping({}) == PipelineConfig()
+
+
+def test_from_mapping_applies_only_the_keys_given():
+    """Keys present override; sibling keys in the same section keep their defaults."""
+    config = PipelineConfig.from_mapping({"foreground": {"blur_kernel_size": 7}})
+    assert config.foreground.blur_kernel_size == 7
+    assert config.foreground.closing_kernel_size == 35
+    assert config.detection == DetectionConfig()
+    assert config.segmentation == SegmentationConfig()
+
+
+def test_from_mapping_can_reconstruct_the_legacy_configuration():
+    """The improvement switches are all reachable from a plain mapping."""
+    config = PipelineConfig.from_mapping(
+        {
+            "foreground": {"fill_holes": False, "closing_kernel_size": 0},
+            "detection": {"min_separation": 0},
+            "segmentation": {"method": "region-growing"},
+        }
+    )
+    assert config == PipelineConfig.legacy()
+
+
+def test_from_mapping_rejects_unknown_section():
+    """A misspelled section name is reported with the valid section names."""
+    pattern = "^Unknown config section\\(s\\): fourground\\. Valid: "
+    with pytest.raises(ConfigError, match=pattern):
+        PipelineConfig.from_mapping({"fourground": {"blur_kernel_size": 3}})
+
+
+def test_from_mapping_lists_every_unknown_section_sorted():
+    """All unknown sections are reported at once, in sorted order."""
+    with pytest.raises(ConfigError, match=r"^Unknown config section\(s\): aaa, zzz\."):
+        PipelineConfig.from_mapping({"zzz": {}, "aaa": {}})
+
+
+def test_from_mapping_rejects_unknown_key_within_a_section():
+    """A key that is not a field of the stage dataclass is rejected, listing valid keys."""
+    with pytest.raises(ConfigError, match=r"^Unknown key\(s\) in \[detection\]: min_seperation\."):
+        PipelineConfig.from_mapping({"detection": {"min_seperation": 15}})
+
+
+def test_from_mapping_unknown_key_message_lists_the_valid_keys():
+    """The message names the fields the section actually accepts."""
+    with pytest.raises(ConfigError, match=r"Valid: .*closing_kernel_size.*fill_holes"):
+        PipelineConfig.from_mapping({"foreground": {"nope": 1}})
+
+
+@pytest.mark.parametrize(
+    ("value", "type_name"),
+    [(5, "int"), ("watershed", "str"), ([1, 2], "list"), (True, "bool")],
+)
+def test_from_mapping_rejects_non_table_section(value, type_name):
+    """A section must be a mapping, not a scalar or a list."""
+    pattern = f"^Config section \\[segmentation\\] must be a table, got {type_name}$"
+    with pytest.raises(ConfigError, match=pattern):
+        PipelineConfig.from_mapping({"segmentation": value})
+
+
+def test_from_mapping_treats_a_none_section_as_absent():
+    """An explicitly null section is skipped rather than rejected."""
+    assert PipelineConfig.from_mapping({"foreground": None}) == PipelineConfig()
+
+
+def test_from_mapping_surfaces_a_rejected_value_as_config_error():
+    """A dataclass ValueError is re-raised as ConfigError naming the section."""
+    pattern = (
+        r"^Invalid value in \[foreground\]: "
+        r"blur_kernel_size must be a positive odd integer, got 4$"
+    )
+    with pytest.raises(ConfigError, match=pattern):
+        PipelineConfig.from_mapping({"foreground": {"blur_kernel_size": 4}})
+
+
+def test_from_mapping_surfaces_a_rejected_value_chained_to_its_cause():
+    """The original ValueError is kept as __cause__ for debugging."""
+    with pytest.raises(ConfigError) as excinfo:
+        PipelineConfig.from_mapping({"detection": {"min_separation": -1}})
+    assert isinstance(excinfo.value.__cause__, ValueError)
+    assert "min_separation must be non-negative" in str(excinfo.value)
+
+
+def test_from_mapping_rejects_unknown_method_as_config_error():
+    """An unknown method string is a ConfigError, not a bare ValueError."""
+    pattern = r"^Unknown segmentation method 'flood'\. Valid: watershed, region-growing$"
+    with pytest.raises(ConfigError, match=pattern):
+        PipelineConfig.from_mapping({"segmentation": {"method": "flood"}})
+
+
+def test_config_error_is_a_value_error():
+    """ConfigError stays catchable as ValueError for callers that only expect that."""
+    assert issubclass(ConfigError, ValueError)
+
+
+# ---------------------------------------------------------------------------
+# PipelineConfig.from_toml
+# ---------------------------------------------------------------------------
+
+
+def test_from_toml_round_trips_a_full_configuration(tmp_path):
+    """Every section and the improvement switches survive a TOML round trip."""
+    path = write_toml(
+        tmp_path,
+        """
+        [foreground]
+        blur_kernel_size = 7
+        fill_holes = false
+        closing_kernel_size = 21
+
+        [detection]
+        boundary_lower = 200
+        min_separation = 9
+
+        [segmentation]
+        method = "region-growing"
+        intensity_threshold = 12
+        overlap_thresholds = [0.5, 0.8]
+        """,
+    )
+    config = PipelineConfig.from_toml(path)
+    assert config == PipelineConfig(
+        foreground=ForegroundConfig(blur_kernel_size=7, fill_holes=False, closing_kernel_size=21),
+        detection=DetectionConfig(boundary_lower=200, min_separation=9),
+        segmentation=SegmentationConfig(
+            method=SegmentationMethod.REGION_GROWING,
+            intensity_threshold=12,
+            overlap_thresholds=(0.5, 0.8),
+        ),
+    )
+
+
+def test_from_toml_converts_an_array_to_a_tuple(tmp_path):
+    """TOML arrays parse as lists; overlap_thresholds is stored as an immutable tuple."""
+    path = write_toml(tmp_path, "[segmentation]\noverlap_thresholds = [0.25, 0.5, 1.0]\n")
+    thresholds = PipelineConfig.from_toml(path).segmentation.overlap_thresholds
+    assert thresholds == (0.25, 0.5, 1.0)
+    assert isinstance(thresholds, tuple)
+
+
+def test_from_toml_empty_file_gives_the_defaults(tmp_path):
+    """A file with no sections is equivalent to an empty mapping."""
+    assert PipelineConfig.from_toml(write_toml(tmp_path, "")) == PipelineConfig()
+
+
+def test_from_toml_rejects_a_missing_file(tmp_path):
+    """A path that does not exist is reported before any parsing is attempted."""
+    missing = tmp_path / "absent.toml"
+    with pytest.raises(
+        ConfigError, match=f"^Config file {re.escape(str(missing))} does not exist$"
+    ):
+        PipelineConfig.from_toml(missing)
+
+
+def test_from_toml_rejects_a_directory(tmp_path):
+    """is_file() also rejects a directory, which cannot be read as TOML."""
+    with pytest.raises(ConfigError, match=r"does not exist$"):
+        PipelineConfig.from_toml(tmp_path)
+
+
+def test_from_toml_rejects_malformed_toml(tmp_path):
+    """A syntax error is reported as ConfigError quoting the offending path."""
+    path = write_toml(tmp_path, "[foreground\nblur_kernel_size = = 5\n")
+    with pytest.raises(
+        ConfigError, match=f"^Could not parse TOML config at {re.escape(str(path))}"
+    ):
+        PipelineConfig.from_toml(path)
+
+
+def test_from_toml_malformed_is_chained_to_the_decode_error(tmp_path):
+    """The tomllib failure is preserved as __cause__."""
+    path = write_toml(tmp_path, "not = = toml")
+    with pytest.raises(ConfigError) as excinfo:
+        PipelineConfig.from_toml(path)
+    assert isinstance(excinfo.value.__cause__, tomllib.TOMLDecodeError)
+
+
+def test_from_toml_rejects_unknown_section(tmp_path):
+    """Section validation applies to files exactly as it does to mappings."""
+    path = write_toml(tmp_path, "[postprocessing]\nenabled = true\n")
+    with pytest.raises(ConfigError, match=r"^Unknown config section\(s\): postprocessing\."):
+        PipelineConfig.from_toml(path)
+
+
+def test_from_toml_rejects_unknown_key(tmp_path):
+    """Key validation applies to files exactly as it does to mappings."""
+    path = write_toml(tmp_path, "[foreground]\nfill_holes_please = true\n")
+    with pytest.raises(
+        ConfigError, match=r"^Unknown key\(s\) in \[foreground\]: fill_holes_please"
+    ):
+        PipelineConfig.from_toml(path)
+
+
+def test_from_toml_rejects_a_non_table_section(tmp_path):
+    """A top-level scalar named like a section is not a table and is rejected."""
+    path = write_toml(tmp_path, "detection = 5\n")
+    with pytest.raises(
+        ConfigError, match=r"^Config section \[detection\] must be a table, got int"
+    ):
+        PipelineConfig.from_toml(path)
+
+
+def test_from_toml_surfaces_an_invalid_value(tmp_path):
+    """A value the dataclass rejects becomes a ConfigError naming the section."""
+    path = write_toml(tmp_path, "[detection]\nboundary_lower = 300\n")
+    with pytest.raises(ConfigError, match=r"^Invalid value in \[detection\]: boundary_lower"):
+        PipelineConfig.from_toml(path)
+
+
+def test_from_toml_surfaces_an_invalid_method(tmp_path):
+    """An unknown method in a file is a ConfigError, not a crash."""
+    path = write_toml(tmp_path, '[segmentation]\nmethod = "grabcut"\n')
+    with pytest.raises(ConfigError, match=r"^Unknown segmentation method 'grabcut'\."):
+        PipelineConfig.from_toml(path)
+
+
+# ---------------------------------------------------------------------------
+# parse_segmentation_method
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", list(SegmentationMethod))
+def test_parse_segmentation_method_passes_enum_members_through(method):
+    """An already-parsed member is returned unchanged."""
+    assert parse_segmentation_method(method) is method
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("watershed", SegmentationMethod.WATERSHED),
+        ("region-growing", SegmentationMethod.REGION_GROWING),
+    ],
+)
+def test_parse_segmentation_method_accepts_the_string_value(value, expected):
+    """The exact string value of each member parses to that member."""
+    assert parse_segmentation_method(value) is expected
+
+
+@pytest.mark.parametrize("value", ["", "WATERSHED", "region_growing", "flood"])
+def test_parse_segmentation_method_rejects_unknown_strings(value):
+    """Unknown names, wrong case and the underscore spelling are all rejected."""
+    message = f"Unknown segmentation method {value!r}. Valid: watershed, region-growing"
+    with pytest.raises(ConfigError, match=f"^{re.escape(message)}$"):
+        parse_segmentation_method(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "type_name"),
+    [(5, "int"), (None, "NoneType"), (0.5, "float"), (["watershed"], "list")],
+)
+def test_parse_segmentation_method_rejects_non_strings(value, type_name):
+    """A non-string value reports its type rather than falling through to the enum lookup."""
+    message = (
+        f"Segmentation method must be a string, got {type_name}. Valid: watershed, region-growing"
+    )
+    with pytest.raises(ConfigError, match=f"^{re.escape(message)}$"):
+        parse_segmentation_method(value)
+
+
+# ---------------------------------------------------------------------------
+# PipelineConfig.evolve
+# ---------------------------------------------------------------------------
+
+
+def test_evolve_without_arguments_returns_an_equal_copy():
+    """Passing nothing keeps every section, sharing the same stage objects."""
+    config = PipelineConfig()
+    evolved = config.evolve()
+    assert evolved == config
+    assert evolved is not config
+    assert evolved.foreground is config.foreground
+
+
+@pytest.mark.parametrize(
+    ("section", "replacement"),
+    [
+        ("foreground", ForegroundConfig(blur_kernel_size=9)),
+        ("detection", DetectionConfig(min_separation=3)),
+        ("segmentation", SegmentationConfig(method=SegmentationMethod.REGION_GROWING)),
+    ],
+)
+def test_evolve_replaces_only_the_section_given(section, replacement):
+    """The named section is swapped by identity; the other two are left untouched."""
+    config = PipelineConfig()
+    evolved = config.evolve(**{section: replacement})
+    assert getattr(evolved, section) is replacement
+    for other in ("foreground", "detection", "segmentation"):
+        if other != section:
+            assert getattr(evolved, other) is getattr(config, other)
+
+
+def test_evolve_leaves_the_original_untouched():
+    """evolve() is non-mutating: the receiver still holds its original sections."""
+    config = PipelineConfig()
+    config.evolve(detection=DetectionConfig(min_separation=0))
+    assert config.detection.min_separation == 15
+
+
+def test_evolve_can_replace_all_three_sections_at_once():
+    """Passing every section rebuilds the whole configuration."""
+    legacy = PipelineConfig.legacy()
+    evolved = PipelineConfig().evolve(
+        foreground=legacy.foreground,
+        detection=legacy.detection,
+        segmentation=legacy.segmentation,
+    )
+    assert evolved == legacy
+
+
+def test_evolve_is_keyword_only():
+    """Sections must be named, so a positional call is a TypeError."""
+    with pytest.raises(TypeError, match="positional"):
+        PipelineConfig().evolve(ForegroundConfig())  # type: ignore[call-arg]
+
+
+# ---------------------------------------------------------------------------
 # Immutability
 # ---------------------------------------------------------------------------
 
@@ -246,11 +711,16 @@ def test_pipeline_keeps_supplied_stage_configs():
     [
         (ForegroundConfig, "blur_kernel_size"),
         (ForegroundConfig, "close_iterations"),
+        (ForegroundConfig, "fill_holes"),
+        (ForegroundConfig, "closing_kernel_size"),
         (DetectionConfig, "boundary_lower"),
         (DetectionConfig, "min_distance_value"),
+        (DetectionConfig, "min_separation"),
+        (SegmentationConfig, "method"),
         (SegmentationConfig, "intensity_threshold"),
         (SegmentationConfig, "overlap_thresholds"),
         (PipelineConfig, "foreground"),
+        (PipelineConfig, "segmentation"),
     ],
 )
 def test_configs_are_frozen(factory, field):
