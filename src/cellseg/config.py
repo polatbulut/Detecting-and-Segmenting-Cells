@@ -61,8 +61,11 @@ class ForegroundConfig:
             membrane outlines into solid cell bodies. Set ``False`` for the
             original behaviour.
         closing_kernel_size: Side length of a second, larger closing pass applied
-            after hole filling, which bridges membrane gaps so partially open
-            cells also fill. ``0`` disables it. Must be odd when non-zero.
+            after hole filling, which bridges the gaps in membranes the threshold
+            broke. It seals outlines but does not itself fill them, so it only
+            recovers whole cell bodies when ``fill_holes`` is also set; on its
+            own it merely thickens the membrane ridges. ``0`` disables it. Must
+            be odd when non-zero.
     """
 
     blur_kernel_size: int = 5

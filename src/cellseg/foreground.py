@@ -9,8 +9,12 @@ foreground.
 Two extra passes close that gap. Filling enclosed background pockets turns each
 complete membrane outline into a solid body, and a second, much larger closing
 bridges the gaps in membranes that the threshold broke, so a repeat fill
-solidifies those cells too. Both passes are configurable and can be switched
-off, which reproduces the original mask bit for bit.
+solidifies those cells too.
+
+The two settings are independent but not orthogonal: ``closing_kernel_size``
+only seals broken outlines, so it recovers whole cell bodies only when
+``fill_holes`` is also on. With ``fill_holes`` off it merely thickens the
+membrane ridges. Turning both off reproduces the original mask bit for bit.
 """
 
 from __future__ import annotations

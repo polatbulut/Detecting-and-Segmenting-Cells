@@ -406,6 +406,11 @@ def _insert_default_command(argv: list[str]) -> list[str]:
     Keeps bare ``cellseg`` and ``cellseg --sample im1`` working as they did
     before subcommands existed.
 
+    Only the *first* token is considered. Every option belongs to a subparser, so
+    a real subcommand can only appear first; scanning the whole list instead
+    would misread an option's value — ``--sample predict`` names a sample, not a
+    command — and then fail to insert the default.
+
     Args:
         argv: Raw argument list.
 
@@ -413,11 +418,8 @@ def _insert_default_command(argv: list[str]) -> list[str]:
         The argument list with a subcommand guaranteed, unless the invocation is
         purely informational (``--help``, ``--version``).
     """
-    for token in argv:
-        if token in COMMANDS:
-            return argv
-        if token in {"-h", "--help", "--version"}:
-            return argv
+    if argv and (argv[0] in COMMANDS or argv[0] in {"-h", "--help", "--version"}):
+        return argv
     return [DEFAULT_COMMAND, *argv]
 
 

@@ -1119,3 +1119,51 @@ def test_overlap_thresholds_are_taken_from_the_command_line_when_given(
 ):
     """Repeated --overlap-threshold replaces the defaults; omitting it keeps them."""
     assert _config_for(argv).segmentation.overlap_thresholds == expected
+
+
+def test_default_command_insertion_only_inspects_the_first_token():
+    """A sample named after a subcommand must not suppress the default command.
+
+    Scanning the whole argv for a command name misread an option's *value*:
+    ``--sample predict`` names a sample, so no subcommand was inserted and
+    argparse then rejected the whole invocation.
+    """
+    assert _insert_default_command([]) == ["evaluate"]
+    assert _insert_default_command(["--sample", "im1"]) == ["evaluate", "--sample", "im1"]
+    assert _insert_default_command(["predict"]) == ["predict"]
+    assert _insert_default_command(["sweep", "--grid", "a.b=1"]) == ["sweep", "--grid", "a.b=1"]
+    # The value happens to spell a command name.
+    assert _insert_default_command(["--sample", "predict"]) == [
+        "evaluate",
+        "--sample",
+        "predict",
+    ]
+    assert _insert_default_command(["--sample", "sweep", "--no-figures"]) == [
+        "evaluate",
+        "--sample",
+        "sweep",
+        "--no-figures",
+    ]
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help", "--version"])
+def test_default_command_insertion_leaves_informational_flags_alone(flag):
+    """--help and --version belong to the top-level parser, not to a subcommand."""
+    assert _insert_default_command([flag]) == [flag]
+
+
+def test_cli_accepts_a_sample_named_after_a_subcommand(tmp_path, capsys):
+    """End to end: a file called predict.png is processed, not mistaken for a command."""
+    directory = tmp_path / "data"
+    directory.mkdir()
+    _write_sample(directory, "cell1")
+    (directory / "cell1.png").rename(directory / "predict.png")
+    (directory / "cell1_gold_mask.txt").rename(directory / "predict_gold_mask.txt")
+    (directory / "cell1_gold_cells.txt").rename(directory / "predict_gold_cells.txt")
+
+    exit_code = main(
+        ["--data-dir", str(directory), "--output-dir", str(tmp_path / "out"), "--no-figures"]
+    )
+
+    assert exit_code == 0
+    assert "predict" in capsys.readouterr().out

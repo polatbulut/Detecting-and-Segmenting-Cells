@@ -209,6 +209,28 @@ def discover_images(data_dir: Path, names: tuple[str, ...] | None = None) -> lis
     return _select_by_name(samples, names)
 
 
+def _sniff_delimiter(path: Path) -> str | None:
+    """Detect whether a text grid is comma- or whitespace-separated.
+
+    The bundled ground truth is whitespace-delimited, but
+    :func:`cellseg.export.save_label_map` writes comma-separated CSV. Without
+    sniffing, the package could not re-read its own exports.
+
+    Args:
+        path: Path to the text file.
+
+    Returns:
+        ``","`` for a comma-separated file, or ``None`` to let NumPy split on
+        arbitrary whitespace.
+    """
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                return "," if "," in stripped else None
+    return None
+
+
 def load_image(path: Path) -> ColorImage:
     """Read a colour micrograph from disk.
 
@@ -239,6 +261,10 @@ def load_label_map(path: Path) -> LabelMap:
     (or, on modern NumPy, raises) for the many images whose cell count exceeds
     255, which would corrupt every downstream metric.
 
+    Both the whitespace-delimited ground-truth grids and the comma-separated CSV
+    written by :func:`cellseg.export.save_label_map` are accepted, so an exported
+    label map can be read straight back in.
+
     Args:
         path: Path to the annotation text file.
 
@@ -253,7 +279,7 @@ def load_label_map(path: Path) -> LabelMap:
         msg = f"Annotation file {path} does not exist"
         raise DatasetError(msg)
     try:
-        raw = np.loadtxt(path, dtype=np.int32)
+        raw = np.loadtxt(path, dtype=np.int32, delimiter=_sniff_delimiter(path))
     except ValueError as error:
         msg = f"Could not parse integer label map at {path}: {error}"
         raise DatasetError(msg) from error

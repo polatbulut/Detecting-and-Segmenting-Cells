@@ -110,7 +110,10 @@ def _jsonable(value: object) -> bool | int | float | str:
         value: Raw parameter value.
 
     Returns:
-        The value, with enums flattened to their string form.
+        The value unchanged when it is already a JSON scalar, otherwise its
+        ``str()``. :class:`~cellseg.config.SegmentationMethod` passes through
+        untouched because a ``StrEnum`` member *is* a ``str``; ``json.dumps``
+        still writes it as its plain value.
     """
     return value if isinstance(value, (bool, int, float, str)) else str(value)
 

@@ -25,6 +25,7 @@ from cellseg.dataset import (
     to_grayscale,
     to_rgb,
 )
+from cellseg.export import ExportFormat, save_label_map
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -470,3 +471,32 @@ def test_colour_conversions_reject_invalid_arrays(
     """Pins that both converters validate shape and dtype before calling OpenCV."""
     with pytest.raises(InvalidArrayError, match="must have"):
         convert(bad_image)  # type: ignore[operator]
+
+
+# ---------------------------------------------------------------------------
+# Round-tripping the package's own CSV export
+# ---------------------------------------------------------------------------
+
+
+def test_load_label_map_reads_back_a_comma_separated_export(tmp_path):
+    """cellseg must be able to re-read a label map it exported itself.
+
+    save_label_map writes comma-separated CSV while the bundled ground truth is
+    whitespace-delimited. Before delimiter sniffing, loading an export raised
+    DatasetError, so the package could not consume its own output.
+    """
+    labels = np.array([[0, 1, 300], [2, 0, 65535]], dtype=np.int32)
+    path = save_label_map(labels, tmp_path / "exported.csv", ExportFormat.CSV)
+
+    assert "," in path.read_text(encoding="utf-8")
+    assert np.array_equal(load_label_map(path), labels)
+
+
+def test_load_label_map_still_reads_whitespace_delimited_ground_truth(tmp_path):
+    """Sniffing must not regress the whitespace-delimited annotation format."""
+    labels = np.array([[0, 7], [300, 0]], dtype=np.int32)
+    path = tmp_path / "gold.txt"
+    np.savetxt(path, labels, fmt="%d")
+
+    assert "," not in path.read_text(encoding="utf-8")
+    assert np.array_equal(load_label_map(path), labels)
